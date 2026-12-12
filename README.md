@@ -114,10 +114,14 @@ The free route is the test number that comes with a Meta developer app. No card,
    npx wrangler secret put WHATSAPP_VERIFY_TOKEN   # any string; you type the same one in Meta
    npx wrangler secret put WHATSAPP_OWNER          # your number, digits only: 919344673908
    ```
-5. In **WhatsApp > Configuration**, set the webhook:
-   - Callback URL: `https://mimir.your-name.workers.dev/whatsapp`
-   - Verify token: the string you just set
-   - Then subscribe to the **messages** field.
+5. Register the webhook. Either open **WhatsApp > Configuration**, set the callback URL to
+   `https://mimir.your-name.workers.dev/whatsapp`, paste the verify token and subscribe to
+   **messages**, or do the same thing over the Graph API:
+
+   ```bash
+   WHATSAPP_APP_ID=... WHATSAPP_APP_SECRET=... WORKER_URL=https://mimir.your-name.workers.dev \
+   WHATSAPP_VERIFY_TOKEN=... ./scripts/subscribe-whatsapp.sh
+   ```
 6. Message the test number from your own WhatsApp.
 
 `WHATSAPP_OWNER` is the only number the bot answers on WhatsApp. Anyone else who finds the test number gets silence.
@@ -179,6 +183,7 @@ src/
   tools/              one file per group of tools
 schema.sql
 scripts/set-webhook.sh
+scripts/subscribe-whatsapp.sh
 test/run.js
 wrangler.toml
 ```
