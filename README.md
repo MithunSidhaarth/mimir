@@ -1,55 +1,59 @@
 # mimir
 
-A personal AI assistant that lives in Telegram. It runs on a Cloudflare Worker, remembers things in D1, thinks with Workers AI, and asks before it does anything that leaves the chat.
+A personal AI assistant that lives in WhatsApp and Telegram. It runs on one Cloudflare Worker, remembers things in D1, thinks with Workers AI, and asks before it does anything that leaves the chat.
 
-No server. No API key. No monthly bill. It stays up because Cloudflare runs it, not because a box somewhere is awake.
+No server, no API key, no monthly bill. It stays up because Cloudflare runs it, not because a box somewhere is awake.
 
 ```
-Telegram  ──webhook──▶  Worker  ──▶  agent loop  ──▶  Workers AI
-                          │              │
-                          │              └──▶  tools (weather, search, news, memory, reminders)
-                          └──▶  D1 (messages, notes, reminders, approvals, usage)
+WhatsApp Cloud API ──webhook──┐
+                              ├─▶ Worker ─▶ agent loop ─▶ Workers AI
+Telegram Bot API ───webhook───┘                 │
+                                                └─▶ tools (weather, search, news, memory, reminders)
 
-cron (*/5 min)  ──▶  due reminders  +  one morning digest a day
+cron (*/5 min) ─▶ due reminders + one morning digest a day
 ```
+
+Both channels talk to the same assistant: one memory, one set of tools, one approval gate. Whichever channel he last spoke on is where reminders and the digest arrive.
 
 ## What it can do
 
-Say these to it in Telegram:
+Say these to it:
 
-- `remind me to call home at 9pm` - fires later, from the cron, even if the chat is closed
+- `remind me to call home at 9pm` - fires later from the cron, even if the chat is closed
 - `what is the weather today` - Open-Meteo, no key
 - `search for the cloudflare workers free tier limits` - DuckDuckGo, falls back to Wikipedia
 - `what's happening with AI internships in India` - Google News RSS
 - `remember my semester exam starts on 5 January` - saved in D1 and put in front of the model on every later turn
 - `read this https://...` - fetches the page and answers from it
 - `/digest` - the morning briefing on demand
-- `/status` - model, calls today, tokens, notes, reminders
+- `/status` - model, channel, calls today, tokens, notes
 
-Everything that changes something outside the chat (`post_json`, `wipe_memory`) stops and shows an **Approve / Deny** card first. The card expires in 30 minutes, a denied or expired action runs nothing, and a second tap on an old card is ignored.
+Everything that changes something outside the chat (`post_json`, `wipe_memory`) stops and asks first: **Approve / Deny** buttons on Telegram, a plain **YES / NO** reply on WhatsApp. The request expires in 30 minutes, a denied or expired one runs nothing, and a second answer on an old request is ignored.
 
 ## The pieces
 
 | Piece | What it does |
 | --- | --- |
-| `src/index.js` | Worker entry: `/telegram` webhook, `/health`, and the `scheduled()` cron handler |
-| `src/agent.js` | The loop: system prompt, history, model call, tool dispatch, approval cards, commands |
+| `src/index.js` | Worker entry: the two webhooks, `/health`, and the `scheduled()` cron handler |
+| `src/agent.js` | The loop: system prompt, history, model call, tool dispatch, approvals, commands |
+| `src/channels/telegram.js` | Bot API calls, message splitting, inline buttons |
+| `src/channels/whatsapp.js` | Meta webhook signature check, Cloud API sends |
 | `src/model.js` | One `complete()` over Workers AI, with Gemini as a fallback if the daily neurons run out |
 | `src/tools/` | 14 tools. Every tool is a plain object: `{ name, description, parameters, run }` |
 | `src/scheduler.js` | Due reminders every 5 minutes, plus the morning digest once a day |
 | `src/db.js` | The only place that touches D1 |
 | `src/time.js` | Timezone math with `Intl`, and the parser behind "in 20m" / "tomorrow 9am" |
-| `schema.sql` | 6 tables: messages, notes, reminders, pending_actions, settings, usage_log |
+| `schema.sql` | 7 tables: messages, notes, reminders, pending_actions, settings, usage_log, inbound_ids |
+
+Conversations are keyed by channel, so `telegram:123456789` and `whatsapp:919344673908` are separate threads with one shared memory of notes and reminders.
 
 The tools the model can call: `now`, `weather`, `web_search`, `news`, `read_url`, `remember`, `recall`, `forget`, `remind`, `list_reminders`, `cancel_reminder`, `status`, `post_json` (gated), `wipe_memory` (gated).
 
 ## Run it
 
-You need Node 20 or newer, a Cloudflare account (free), and Telegram.
+You need Node 20 or newer, a Cloudflare account (free), and a way to send messages: a Telegram bot, a WhatsApp test number, or both.
 
-**1. Make a bot.** Message [@BotFather](https://t.me/BotFather), send `/newbot`, pick a name and a username ending in `bot`. Copy the token it gives you.
-
-**2. Install.**
+**1. Install and log in.**
 
 ```bash
 git clone https://github.com/MithunSidhaarth/mimir.git
@@ -58,26 +62,19 @@ npm install
 npx wrangler login
 ```
 
-**3. Create the database.**
+**2. Create the database.**
 
 ```bash
 npx wrangler d1 create mimir
 ```
 
-It prints a `database_id`. Paste it into `wrangler.toml` where it says `REPLACE_WITH_YOUR_D1_DATABASE_ID`, then create the tables:
+It prints a `database_id`. Paste it into `wrangler.toml`, then create the tables:
 
 ```bash
 npm run db:init
 ```
 
-**4. Add the secrets.**
-
-```bash
-npx wrangler secret put TELEGRAM_BOT_TOKEN      # the BotFather token
-npx wrangler secret put TELEGRAM_WEBHOOK_SECRET # any long random string, e.g. openssl rand -hex 24
-```
-
-**5. Deploy.**
+**3. Deploy.**
 
 ```bash
 npm run deploy
@@ -85,16 +82,47 @@ npm run deploy
 
 Wrangler prints the URL, something like `https://mimir.your-name.workers.dev`.
 
-**6. Point Telegram at it.**
+### Telegram
 
-```bash
-TELEGRAM_BOT_TOKEN=... WORKER_URL=https://mimir.your-name.workers.dev \
-TELEGRAM_WEBHOOK_SECRET=... ./scripts/set-webhook.sh
-```
+1. Message [@BotFather](https://t.me/BotFather), send `/newbot`, pick a name and a username ending in `bot`. Copy the token.
+2. ```bash
+   npx wrangler secret put TELEGRAM_BOT_TOKEN      # the BotFather token
+   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET # any long random string
+   ```
+3. Point Telegram at the worker:
+   ```bash
+   TELEGRAM_BOT_TOKEN=... WORKER_URL=https://mimir.your-name.workers.dev \
+   TELEGRAM_WEBHOOK_SECRET=... ./scripts/set-webhook.sh
+   ```
+4. Send `/start`. The first chat to talk to it becomes the owner; every other chat is ignored.
 
-**7. Talk to it.** Open your bot, send `/start`. The first chat to talk to it becomes the owner, and every other chat gets turned away. If you want to pin that down, set `OWNER_CHAT_ID` as a secret with your numeric id.
+### WhatsApp
 
-That is the whole run order. The cron is already in `wrangler.toml`, so reminders and the digest start working as soon as the Worker is deployed.
+The free route is the test number that comes with a Meta developer app. No card, nothing purchased, and no new phone number: you message the test number from your own WhatsApp and it replies to you.
+
+1. Create an app at [developers.facebook.com](https://developers.facebook.com/apps), type **Business**, then add the **WhatsApp** product. Meta creates a test number and a WhatsApp Business Account for it.
+2. In **WhatsApp > API setup**, add your own number under **To** as a recipient. Meta only delivers to numbers on that list, and that list is the whole allowlist.
+3. Copy three things from that page and one from **App settings > Basic**:
+   - **Phone number ID** (the test number's id, not the phone number)
+   - the **temporary access token** (24 hours, fine for a first run)
+   - **App secret** (App settings > Basic)
+4. Set them, plus a verify token you invent:
+   ```bash
+   npx wrangler secret put WHATSAPP_PHONE_NUMBER_ID
+   npx wrangler secret put WHATSAPP_TOKEN
+   npx wrangler secret put WHATSAPP_APP_SECRET
+   npx wrangler secret put WHATSAPP_VERIFY_TOKEN   # any string; you type the same one in Meta
+   npx wrangler secret put WHATSAPP_OWNER          # your number, digits only: 919344673908
+   ```
+5. In **WhatsApp > Configuration**, set the webhook:
+   - Callback URL: `https://mimir.your-name.workers.dev/whatsapp`
+   - Verify token: the string you just set
+   - Then subscribe to the **messages** field.
+6. Message the test number from your own WhatsApp.
+
+`WHATSAPP_OWNER` is the only number the bot answers on WhatsApp. Anyone else who finds the test number gets silence.
+
+Two limits worth knowing: the temporary token expires after 24 hours, and free-form replies are allowed inside a 24-hour window after your last message. For something that runs for months, create a system user in a Meta Business account and use its permanent token instead of the temporary one.
 
 ## Free tier, in numbers
 
@@ -104,6 +132,7 @@ That is the whole run order. The cron is already in `wrangler.toml`, so reminder
 | D1 storage | 5 GB | a few KB per conversation |
 | D1 rows read | 5,000,000/day | ~30 per message |
 | Workers AI | 10,000 neurons/day | roughly 40-70 back-and-forth turns on the default model |
+| WhatsApp Cloud API | free test number | the 24-hour service window covers a chat with yourself |
 
 The default model is `@cf/openai/gpt-oss-120b` (128k context, function calling). Swap it in `wrangler.toml`: `@cf/meta/llama-3.3-70b-instruct-fp8-fast` is the other one with solid tool calling. If the daily neuron budget runs out, set a `GEMINI_API_KEY` secret and `src/model.js` falls back to Gemini's free tier automatically.
 
@@ -111,13 +140,15 @@ The default model is `@cf/openai/gpt-oss-120b` (128k context, function calling).
 
 ## Notes on the design
 
-**Webhook, not polling.** A polling bot needs a process that never stops, which means a server. A webhook wakes the Worker only when a message arrives, so the free tier covers it and there is nothing to keep alive.
+**Webhooks, not polling.** A polling bot needs a process that never stops, which means a server. Webhooks wake the Worker only when a message arrives, so the free tier covers it and there is nothing to keep alive.
 
-**Answer Telegram first, think afterwards.** The webhook returns `200` immediately and does the model work in `ctx.waitUntil`, so Telegram never retries a slow turn.
+**Answer the platform first, think afterwards.** Both webhooks return `200` immediately and do the model work in `ctx.waitUntil`, so neither Meta nor Telegram retries a slow turn.
 
-**The tool loop is capped at 4 rounds.** Enough for search → read → answer, and it stops a confused model from spinning.
+**One assistant, two transports.** `src/channels/` is the only place that knows what Telegram or WhatsApp looks like. The agent, tools, memory and approvals never check which channel they are on; they just get a chat key.
 
-**Approval is stored, not just shown.** The pending action is a row in D1 with an expiry, so a tap can be checked, expired, or ignored long after the message scrolled away. The tool only runs on the tap.
+**WhatsApp webhooks are verified, not trusted.** Every POST is checked against `X-Hub-Signature-256` with the app secret before a single byte is parsed, and repeated deliveries are dropped by message id.
+
+**Approval is stored, not just shown.** The pending action is a row in D1 with an expiry, so a tap or a "yes" can be checked, expired, or ignored long after the message scrolled away. The tool only runs on the answer.
 
 **Tool-call parsing is defensive.** Workers AI models return tool calls in slightly different shapes. `src/model.js` normalises them, so switching models does not break the loop.
 
@@ -129,20 +160,23 @@ The default model is `@cf/openai/gpt-oss-120b` (128k context, function calling).
 npm test
 ```
 
-15 tests, no account and no network needed. They run the real Worker code against a D1 stand-in backed by `node:sqlite`, a scripted model, and a local server that speaks the Telegram Bot API. They cover the tool loop, owner claiming, reminders firing on the cron, the digest going out once, and the approval gate: deny, approve, second tap, and expiry.
+22 tests, no account and no network needed. They run the real Worker code against a D1 stand-in backed by `node:sqlite`, a scripted model, and a local server that speaks both the Telegram Bot API and the WhatsApp Graph API. They cover the tool loop, owner gating on both channels, the WhatsApp verify handshake and signature check, duplicate webhook deliveries, reminders firing on the cron, the digest going out once, and the approval gate on both channels: deny, approve, second tap, expiry.
 
 ## Layout
 
 ```
 src/
-  index.js      worker entry (fetch + scheduled)
-  agent.js      conversation loop, commands, approval cards
-  model.js      Workers AI + Gemini fallback
-  telegram.js   Bot API calls, message splitting
-  scheduler.js  reminders, morning digest
-  db.js         D1 helpers
-  time.js       timezone helpers and "when" parser
-  tools/        one file per group of tools
+  index.js            worker entry (fetch + scheduled)
+  agent.js            conversation loop, commands, approvals
+  model.js            Workers AI + Gemini fallback
+  channels/
+    index.js          chat keys, send-to-a-channel
+    telegram.js       Bot API calls, message splitting
+    whatsapp.js       signature check, Graph API sends
+  scheduler.js        reminders, morning digest
+  db.js               D1 helpers
+  time.js             timezone helpers and "when" parser
+  tools/              one file per group of tools
 schema.sql
 scripts/set-webhook.sh
 test/run.js

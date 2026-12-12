@@ -25,6 +25,13 @@ APPROVAL_TTL_MINUTES = "30"
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
 # Secrets (set with `wrangler secret put NAME`):
-#   TELEGRAM_BOT_TOKEN       from @BotFather
-#   TELEGRAM_WEBHOOK_SECRET  any random string, checked on every webhook call
-#   OWNER_CHAT_ID            your numeric Telegram id (optional: first chat claims the bot)
+#   Telegram
+#     TELEGRAM_BOT_TOKEN       from @BotFather
+#     TELEGRAM_WEBHOOK_SECRET  any random string, checked on every webhook call
+#     OWNER_CHAT_ID            your numeric Telegram id (optional: first chat claims the bot)
+#   WhatsApp Cloud API
+#     WHATSAPP_PHONE_NUMBER_ID  the test number's id from Meta
+#     WHATSAPP_TOKEN            access token from Meta
+#     WHATSAPP_APP_SECRET       app secret, used to verify webhook signatures
+#     WHATSAPP_VERIFY_TOKEN     any string, the same one you type in Meta
+#     WHATSAPP_OWNER            the one number it answers, digits only

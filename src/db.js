@@ -118,3 +118,7 @@ export async function usageToday(env, day) {
   ).bind(day).first();
   return row || { calls: 0, in_tokens: 0, out_tokens: 0 };
 }
+
+export async function pruneInbound(env, beforeMs) {
+  await env.DB.prepare('DELETE FROM inbound_ids WHERE created_at < ?').bind(beforeMs).run();
+}

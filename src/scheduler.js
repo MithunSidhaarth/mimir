@@ -1,7 +1,7 @@
 // Cron work: fire due reminders, send the morning digest once a day.
 
 import * as db from './db.js';
-import { send } from './telegram.js';
+import { sendTo, chatKey } from './channels/index.js';
 import { complete, modelName } from './model.js';
 import { humanTime, dayKey, minutesOfDay, weekday } from './time.js';
 import { ownerChatId } from './agent.js';
@@ -16,7 +16,7 @@ export async function runDueReminders(env) {
   let sent = 0;
   for (const row of rows) {
     try {
-      await send(env, row.chat_id, `Reminder: ${row.body}`);
+      await sendTo(env, row.chat_id, `Reminder: ${row.body}`);
       await db.closeReminder(env, row.id, 'sent');
       sent += 1;
     } catch (err) {
@@ -26,25 +26,37 @@ export async function runDueReminders(env) {
   return sent;
 }
 
+// Where proactive messages go: whichever channel he last spoke on.
+export async function notifyTarget(env) {
+  const stored = await db.getSetting(env, 'notify_target', '');
+  if (stored) return stored;
+  const owner = await ownerChatId(env);
+  return owner ? chatKey('telegram', owner) : null;
+}
+
+export async function pruneInbound(env) {
+  await db.pruneInbound(env, Date.now() - 7 * 86400000).catch(() => {});
+}
+
 export async function maybeDigest(env) {
   if (String(env.DIGEST_ENABLED || 'true').toLowerCase() === 'false') return false;
   const tz = env.TIMEZONE || 'Asia/Kolkata';
   const [hours, minutes] = String(env.DIGEST_TIME || '07:30').split(':').map(Number);
-  const target = (Number(hours) || 0) * 60 + (Number(minutes) || 0);
+  const targetMinute = (Number(hours) || 0) * 60 + (Number(minutes) || 0);
   const now = Date.now();
   const local = minutesOfDay(now, tz);
-  if (local < target || local > target + DIGEST_WINDOW_MINUTES) return false;
+  if (local < targetMinute || local > targetMinute + DIGEST_WINDOW_MINUTES) return false;
 
-  const owner = await ownerChatId(env);
-  if (!owner) return false;
+  const target = await notifyTarget(env);
+  if (!target) return false;
 
   const today = dayKey(now, tz);
-  const key = `digest:${owner}`;
+  const key = `digest:${target}`;
   const last = await db.getSetting(env, key, '');
   if (last === today) return false;
 
   await db.setSetting(env, key, today);
-  await sendDigest(env, owner, { reason: 'scheduled' });
+  await sendDigest(env, target, { reason: 'scheduled' });
   return true;
 }
 
@@ -57,12 +69,13 @@ async function safely(fn, fallback = null) {
   }
 }
 
-export async function sendDigest(env, chatId, opts = {}) {
+export async function sendDigest(env, chatKeyTarget, opts = {}) {
   const tz = env.TIMEZONE || 'Asia/Kolkata';
   const now = Date.now();
   const ctx = {
     env,
-    chatId,
+    key: chatKeyTarget,
+    chatId: chatKeyTarget,
     now,
     timeZone: tz,
     city: env.DIGEST_CITY || 'Bengaluru',
@@ -73,8 +86,8 @@ export async function sendDigest(env, chatId, opts = {}) {
   const [forecast, headlines, reminders, notes] = await Promise.all([
     safely(() => weather.run({ city: ctx.city }, ctx)),
     safely(() => news.run({ limit: 3 }, ctx)),
-    safely(() => db.pendingReminders(env, chatId, 5), []),
-    safely(() => db.listNotes(env, chatId, 4), []),
+    safely(() => db.pendingReminders(env, chatKeyTarget, 5), []),
+    safely(() => db.listNotes(env, chatKeyTarget, 4), []),
   ]);
 
   const data = {
@@ -110,7 +123,7 @@ export async function sendDigest(env, chatId, opts = {}) {
   }
 
   if (!text) text = fallbackDigest(data);
-  await send(env, chatId, `Morning.\n\n${text}`);
+  await sendTo(env, chatKeyTarget, `Morning.\n\n${text}`);
   return text;
 }
 

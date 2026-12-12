@@ -95,3 +95,12 @@ export async function typing(env, chatId) {
     // cosmetic only
   }
 }
+
+export const telegram = {
+  name: 'telegram',
+  send,
+  edit,
+  typing,
+  answerCallback,
+  setCommands,
+};

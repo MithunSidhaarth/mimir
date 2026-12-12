@@ -1,13 +1,16 @@
 // The conversation loop: build context, call the model, run tools, gate side effects.
+// It is channel-agnostic: it gets a chat key and a channel name, nothing more.
 
 import { complete, modelName } from './model.js';
 import { toolSpecs, findTool } from './tools/index.js';
-import { send, edit, typing, answerCallback, setCommands } from './telegram.js';
+import { CHANNELS, chatKey } from './channels/index.js';
 import { humanTime, weekday, dayKey } from './time.js';
 import * as db from './db.js';
 
 const MAX_ROUNDS = 4;
 const HISTORY_DEFAULT = 14;
+const YES = /^(yes|y|yeah|approve|approved|ok|okay|do it|go ahead)\b/i;
+const NO = /^(no|n|nope|deny|denied|cancel|stop)\b/i;
 
 function config(env) {
   return {
@@ -25,17 +28,31 @@ export async function ownerChatId(env) {
   return stored ? Number(stored) : null;
 }
 
-async function claimOwner(env, chatId) {
-  const current = await ownerChatId(env);
-  if (current) return current === chatId ? chatId : null;
-  await db.setSetting(env, 'owner_chat_id', chatId);
-  return chatId;
+async function telegramAllowed(env, id) {
+  const owner = await ownerChatId(env);
+  if (owner) return owner === Number(id);
+  await db.setSetting(env, 'owner_chat_id', String(id));
+  return true;
+}
+
+// The WhatsApp test number only ever talks to one person. Anyone else is ignored.
+function whatsappAllowed(env, id) {
+  const allowed = String(env.WHATSAPP_OWNER || '').replace(/[^0-9]/g, '');
+  const sender = String(id || '').replace(/[^0-9]/g, '');
+  if (!allowed) return true; // not configured yet: the first sender claims it
+  return allowed === sender;
+}
+
+async function allowed(env, channel, id) {
+  if (channel === 'telegram') return telegramAllowed(env, id);
+  if (channel === 'whatsapp') return whatsappAllowed(env, id);
+  return false;
 }
 
 function buildSystemPrompt(env, ctx, notes) {
   const cfg = config(env);
   const lines = [
-    `You are Mimir, ${env.OWNER_NAME || 'Mithun'}'s personal assistant. You run on his own Cloudflare Worker and you only talk to him, in Telegram.`,
+    `You are Mimir, ${env.OWNER_NAME || 'Mithun'}'s personal assistant. You run on his own Cloudflare Worker and you only talk to him, in Telegram or WhatsApp.`,
     '',
     `Right now it is ${humanTime(ctx.now, cfg.timeZone)} (${weekday(ctx.now, cfg.timeZone)}), timezone ${cfg.timeZone}.`,
     '',
@@ -48,7 +65,7 @@ function buildSystemPrompt(env, ctx, notes) {
     'Tools:',
     '- remember: save anything durable he tells you (a deadline, a preference, a person, a project). Do it without asking.',
     '- remind: schedule a reminder when he says "remind me", or when a deadline matters.',
-    '- post_json and wipe_memory change something outside this chat. They always need his tap first, so just call them and let the bot ask.',
+    '- post_json and wipe_memory change something outside this chat. They always need his confirmation first, so just call them and let the bot ask.',
     '',
     'His timezone is Asia/Kolkata, so "today" and "tomorrow" mean his local time.',
   ];
@@ -74,44 +91,96 @@ async function askApproval(env, ctx, tool, args) {
   const summary = tool.summarise ? tool.summarise(args || {}) : `${tool.name} with ${JSON.stringify(args)}`;
   await db.createPending(env, {
     id,
-    chatId: ctx.chatId,
+    chatId: ctx.key,
     tool: tool.name,
     args: args || {},
     summary,
     createdAt: ctx.now,
     expiresAt: ctx.now + cfg.approvalTtlMinutes * 60000,
   });
-  await send(
-    env,
-    ctx.chatId,
-    `Before I do this, your call:\n\n${summary}\n\nExpires in ${cfg.approvalTtlMinutes} minutes.`,
-    {
-      reply_markup: {
-        inline_keyboard: [[
-          { text: 'Approve', callback_data: `ap:${id}` },
-          { text: 'Deny', callback_data: `no:${id}` },
-        ]],
+
+  if (ctx.channel === 'telegram') {
+    await CHANNELS.telegram.send(
+      env,
+      ctx.id,
+      `Before I do this, your call:\n\n${summary}\n\nExpires in ${cfg.approvalTtlMinutes} minutes.`,
+      {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: 'Approve', callback_data: `ap:${id}` },
+            { text: 'Deny', callback_data: `no:${id}` },
+          ]],
+        },
       },
-    },
+    );
+    return;
+  }
+  await CHANNELS.whatsapp.send(
+    env,
+    ctx.id,
+    `Before I do this, your call:\n\n${summary}\n\nReply YES to approve or NO to deny. Expires in ${cfg.approvalTtlMinutes} minutes.`,
   );
 }
 
-export async function handleMessage(env, msg) {
-  const chatId = msg.chat && msg.chat.id;
-  const text = (msg.text || '').trim();
-  if (!chatId || !text) return;
+// WhatsApp has no buttons, so a plain yes/no answers the newest open request.
+async function answerPendingByText(env, ctx, text) {
+  const wantsYes = YES.test(text);
+  const wantsNo = NO.test(text);
+  if (!wantsYes && !wantsNo) return false;
 
-  const owner = await claimOwner(env, chatId);
-  if (owner !== chatId) {
-    await send(env, chatId, 'This bot belongs to one person. Ask him for his own.');
-    return;
+  const row = await env.DB.prepare(
+    "SELECT * FROM pending_actions WHERE chat_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+  ).bind(ctx.key).first();
+  if (!row) return false;
+
+  if (Date.now() > row.expires_at) {
+    await db.closePending(env, row.id, 'expired');
+    await ctx.channelSend(`That request expired without an answer. Nothing was sent.`);
+    return true;
   }
+  if (wantsNo) {
+    await db.closePending(env, row.id, 'denied');
+    await ctx.channelSend(`Denied. Nothing was sent.`);
+    return true;
+  }
+
+  const tool = findTool(row.tool);
+  if (!tool) {
+    await db.closePending(env, row.id, 'failed', 'unknown tool');
+    await ctx.channelSend(`That tool no longer exists. Nothing was sent.`);
+    return true;
+  }
+  let result;
+  try {
+    result = await tool.run(JSON.parse(row.args), ctx);
+  } catch (err) {
+    result = { error: String((err && err.message) || err) };
+  }
+  const failed = result && result.error;
+  await db.closePending(env, row.id, failed ? 'failed' : 'approved', JSON.stringify(result));
+  await ctx.channelSend(
+    failed ? `Failed: ${result.error}` : `Done. ${JSON.stringify(result).slice(0, 600)}`,
+  );
+  return true;
+}
+
+export async function handleMessage(env, incoming) {
+  const { channel: channelName, id, text } = incoming;
+  const clean = String(text || '').trim();
+  const channel = CHANNELS[channelName];
+  if (!channel || !id || !clean) return;
+  if (!(await allowed(env, channelName, id))) return;
 
   const cfg = config(env);
   const now = Date.now();
+  const key = chatKey(channelName, id);
   const ctx = {
     env,
-    chatId,
+    key,
+    chatId: key,
+    id,
+    channel: channelName,
+    channelSend: (body) => channel.send(env, id, body),
     now,
     timeZone: cfg.timeZone,
     city: cfg.city,
@@ -119,20 +188,25 @@ export async function handleMessage(env, msg) {
     dateKey: dayKey(now, cfg.timeZone),
   };
 
-  if (text.startsWith('/')) {
-    await handleCommand(env, ctx, text);
+  // Remember where to deliver proactive messages (reminders, the digest).
+  await db.setSetting(env, 'notify_target', key);
+
+  if (clean.startsWith('/')) {
+    await handleCommand(env, ctx, clean);
     return;
   }
 
-  await typing(env, chatId);
-  await db.addMessage(env, chatId, 'user', text);
+  if (await answerPendingByText(env, ctx, clean)) return;
 
-  const notes = await db.listNotes(env, chatId, 15);
+  if (channel.typing) await channel.typing(env, id);
+  await db.addMessage(env, key, 'user', clean);
+
+  const notes = await db.listNotes(env, key, 15);
   const system = buildSystemPrompt(env, ctx, notes);
-  const history = await db.recentMessages(env, chatId, cfg.history);
+  const history = await db.recentMessages(env, key, cfg.history);
   const messages = [
     ...history.map((m) => ({ role: m.role, content: m.content })),
-    { role: 'user', content: text },
+    { role: 'user', content: clean },
   ];
 
   let reply = '';
@@ -147,7 +221,7 @@ export async function handleMessage(env, msg) {
         maxTokens: 700,
       });
     } catch (err) {
-      await send(env, chatId, `My model call failed: ${(err && err.message) || err}`);
+      await ctx.channelSend(`My model call failed: ${(err && err.message) || err}`);
       return;
     }
     await db.logUsage(env, ctx.dateKey, resp.model, resp.inTokens, resp.outTokens);
@@ -166,10 +240,10 @@ export async function handleMessage(env, msg) {
         continue;
       }
       if (tool.needsApproval) {
-        if (resp.text) await send(env, chatId, resp.text);
+        if (resp.text) await ctx.channelSend(resp.text);
         await askApproval(env, ctx, tool, call.args);
-        if (resp.text) await db.addMessage(env, chatId, 'assistant', resp.text);
-        await db.trimMessages(env, chatId, 200);
+        if (resp.text) await db.addMessage(env, key, 'assistant', resp.text);
+        await db.trimMessages(env, key, 200);
         return;
       }
       const out = await runTool(tool, call.args, ctx);
@@ -178,9 +252,9 @@ export async function handleMessage(env, msg) {
   }
 
   if (!reply) reply = 'I could not finish that one. Try asking again in a simpler way.';
-  await send(env, chatId, reply);
-  await db.addMessage(env, chatId, 'assistant', reply);
-  await db.trimMessages(env, chatId, 200);
+  await ctx.channelSend(reply);
+  await db.addMessage(env, key, 'assistant', reply);
+  await db.trimMessages(env, key, 200);
 }
 
 async function handleCommand(env, ctx, text) {
@@ -189,10 +263,8 @@ async function handleCommand(env, ctx, text) {
   const arg = rest.join(' ').trim();
 
   if (cmd === 'start') {
-    await setCommands(env).catch(() => {});
-    await send(
-      env,
-      ctx.chatId,
+    await CHANNELS.telegram.setCommands(env).catch(() => {});
+    await ctx.channelSend(
       'Online. I am running on a Cloudflare Worker, so I stay up without a server.\n\n' +
         'Things to try:\n' +
         '- remind me to call home at 9pm\n' +
@@ -205,34 +277,32 @@ async function handleCommand(env, ctx, text) {
   }
 
   if (cmd === 'reminders') {
-    const rows = await db.pendingReminders(env, ctx.chatId);
+    const rows = await db.pendingReminders(env, ctx.key);
     if (!rows.length) {
-      await send(env, ctx.chatId, 'Nothing scheduled.');
+      await ctx.channelSend('Nothing scheduled.');
       return;
     }
-    const lines = rows.map((r) => `#${r.id} ${r.body} - ${humanTime(r.due_at, ctx.timeZone)}`);
-    await send(env, ctx.chatId, lines.join('\n'));
+    await ctx.channelSend(rows.map((r) => `#${r.id} ${r.body} - ${humanTime(r.due_at, ctx.timeZone)}`).join('\n'));
     return;
   }
 
   if (cmd === 'notes') {
-    const rows = await db.listNotes(env, ctx.chatId, 20);
+    const rows = await db.listNotes(env, ctx.key, 20);
     if (!rows.length) {
-      await send(env, ctx.chatId, 'Nothing saved yet. Tell me something and I will keep it.');
+      await ctx.channelSend('Nothing saved yet. Tell me something and I will keep it.');
       return;
     }
-    await send(env, ctx.chatId, rows.map((r) => `#${r.id} ${r.body}`).join('\n'));
+    await ctx.channelSend(rows.map((r) => `#${r.id} ${r.body}`).join('\n'));
     return;
   }
 
   if (cmd === 'status') {
     const usage = await db.usageToday(env, ctx.dateKey);
-    const notes = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE chat_id = ?').bind(ctx.chatId).first();
-    await send(
-      env,
-      ctx.chatId,
+    const notes = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE chat_id = ?').bind(ctx.key).first();
+    await ctx.channelSend(
       [
         `Model: ${ctx.model}`,
+        `Channel: ${ctx.channel}`,
         `Calls today: ${usage.calls}`,
         `Tokens in/out: ${usage.in_tokens}/${usage.out_tokens}`,
         `Notes saved: ${notes ? notes.n : 0}`,
@@ -244,21 +314,21 @@ async function handleCommand(env, ctx, text) {
 
   if (cmd === 'digest') {
     const { sendDigest } = await import('./scheduler.js');
-    await sendDigest(env, ctx.chatId, { force: true });
+    await sendDigest(env, ctx.key, { force: true });
     return;
   }
 
   if (cmd === 'forget') {
     if (!arg) {
-      await send(env, ctx.chatId, 'Which note? /notes lists them, then /forget <id>.');
+      await ctx.channelSend('Which note? /notes lists them, then /forget <id>.');
       return;
     }
-    const removed = await db.deleteNote(env, ctx.chatId, Number(arg));
-    await send(env, ctx.chatId, removed ? `Deleted #${arg}.` : `No note #${arg}.`);
+    const removed = await db.deleteNote(env, ctx.key, Number(arg));
+    await ctx.channelSend(removed ? `Deleted #${arg}.` : `No note #${arg}.`);
     return;
   }
 
-  await send(env, ctx.chatId, `Unknown command ${raw}.`);
+  await ctx.channelSend(`Unknown command ${raw}.`);
 }
 
 export async function handleCallback(env, query) {
@@ -269,19 +339,20 @@ export async function handleCallback(env, query) {
   const messageId = message.message_id;
   if (!chatId || !id) return;
 
+  const key = chatKey('telegram', chatId);
   const row = await db.getPending(env, id);
-  if (!row || row.chat_id !== chatId) {
-    await answerCallback(env, query.id, 'That one is gone.');
+  if (!row || row.chat_id !== key) {
+    await CHANNELS.telegram.answerCallback(env, query.id, 'That one is gone.');
     return;
   }
   if (row.status !== 'pending') {
-    await answerCallback(env, query.id, `Already ${row.status}.`);
+    await CHANNELS.telegram.answerCallback(env, query.id, `Already ${row.status}.`);
     return;
   }
   if (Date.now() > row.expires_at) {
     await db.closePending(env, id, 'expired');
-    await edit(env, chatId, messageId, `${row.summary}\n\nExpired without an answer. Nothing was sent.`);
-    await answerCallback(env, query.id, 'Expired');
+    await CHANNELS.telegram.edit(env, chatId, messageId, `${row.summary}\n\nExpired without an answer. Nothing was sent.`);
+    await CHANNELS.telegram.answerCallback(env, query.id, 'Expired');
     return;
   }
 
@@ -289,28 +360,33 @@ export async function handleCallback(env, query) {
 
   if (verb === 'no') {
     await db.closePending(env, id, 'denied');
-    await edit(env, chatId, messageId, `${original}\n\nDenied. Nothing was sent.`);
-    await answerCallback(env, query.id, 'Denied');
+    await CHANNELS.telegram.edit(env, chatId, messageId, `${original}\n\nDenied. Nothing was sent.`);
+    await CHANNELS.telegram.answerCallback(env, query.id, 'Denied');
     return;
   }
 
   const tool = findTool(row.tool);
   if (!tool) {
     await db.closePending(env, id, 'failed', 'unknown tool');
-    await edit(env, chatId, messageId, `${original}\n\nThat tool no longer exists. Nothing was sent.`);
-    await answerCallback(env, query.id, 'Unknown tool');
+    await CHANNELS.telegram.edit(env, chatId, messageId, `${original}\n\nThat tool no longer exists. Nothing was sent.`);
+    await CHANNELS.telegram.answerCallback(env, query.id, 'Unknown tool');
     return;
   }
 
-  await answerCallback(env, query.id, 'Running');
+  await CHANNELS.telegram.answerCallback(env, query.id, 'Running');
+  const now = Date.now();
   const ctx = {
     env,
-    chatId,
-    now: Date.now(),
+    key,
+    chatId: key,
+    id: chatId,
+    channel: 'telegram',
+    channelSend: (body) => CHANNELS.telegram.send(env, chatId, body),
+    now,
     timeZone: env.TIMEZONE || 'Asia/Kolkata',
     city: env.DIGEST_CITY || 'Bengaluru',
     model: modelName(env),
-    dateKey: dayKey(Date.now(), env.TIMEZONE || 'Asia/Kolkata'),
+    dateKey: dayKey(now, env.TIMEZONE || 'Asia/Kolkata'),
   };
 
   let result;
@@ -321,14 +397,18 @@ export async function handleCallback(env, query) {
   }
   const failed = result && result.error;
   await db.closePending(env, id, failed ? 'failed' : 'approved', JSON.stringify(result));
-  const outcome = failed
-    ? `Failed: ${result.error}`
-    : `Done. ${JSON.stringify(result).slice(0, 600)}`;
-  await edit(env, chatId, messageId, `${original}\n\n${outcome}`);
+  const outcome = failed ? `Failed: ${result.error}` : `Done. ${JSON.stringify(result).slice(0, 600)}`;
+  await CHANNELS.telegram.edit(env, chatId, messageId, `${original}\n\n${outcome}`);
 }
 
 export async function handleUpdate(env, update) {
-  if (update.message) return handleMessage(env, update.message);
+  if (update.message) {
+    return handleMessage(env, {
+      channel: 'telegram',
+      id: update.message.chat && update.message.chat.id,
+      text: update.message.text,
+    });
+  }
   if (update.callback_query) return handleCallback(env, update.callback_query);
   return undefined;
 }

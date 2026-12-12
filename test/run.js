@@ -9,12 +9,13 @@
 // Everything else (the agent loop, tools, approval gate, cron) is the real code.
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import worker from '../src/index.js';
 import { parseWhen, zonedToUtc, humanTime } from '../src/time.js';
-import { chunk } from '../src/telegram.js';
+import { chunk } from '../src/channels/telegram.js';
 
 const schema = fs.readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 const realFetch = globalThis.fetch;
@@ -80,14 +81,15 @@ function startTelegram() {
       body += part;
     });
     req.on('end', () => {
-      const method = req.url.split('/').pop();
+      const isGraph = req.url.startsWith('/v21.0/');
+      const method = isGraph ? 'whatsappSend' : req.url.split('/').pop();
       let payload = {};
       try {
         payload = body ? JSON.parse(body) : {};
       } catch {
         payload = { raw: body };
       }
-      state.calls.push({ method, payload });
+      state.calls.push({ method, payload, path: req.url });
       state.messageId += 1;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, result: { message_id: state.messageId, message_thread_id: null } }));
@@ -100,6 +102,7 @@ function startTelegram() {
         port,
         calls: state.calls,
         sent: () => state.calls.filter((c) => c.method === 'sendMessage').map((c) => c.payload.text),
+        waSent: () => state.calls.filter((c) => c.method === 'whatsappSend').map((c) => c.payload.text.body),
         last: () => state.calls[state.calls.length - 1],
         close: () => new Promise((done) => server.close(done)),
       });
@@ -164,6 +167,12 @@ function makeEnv(telegram, ai, extra = {}) {
     DIGEST_CITY: 'Bengaluru',
     MAX_HISTORY: '14',
     APPROVAL_TTL_MINUTES: '30',
+    WHATSAPP_VERIFY_TOKEN: 'verify-me',
+    WHATSAPP_APP_SECRET: 'app-secret',
+    WHATSAPP_PHONE_NUMBER_ID: '1234567890',
+    WHATSAPP_TOKEN: 'wa-test-token',
+    WHATSAPP_OWNER: '',
+    WHATSAPP_GRAPH_BASE: `http://127.0.0.1:${telegram.port}`,
     ...extra,
   };
 }
@@ -177,6 +186,43 @@ async function deliver(env, update) {
     body: JSON.stringify(update),
   });
   const response = await worker.fetch(request, env, ctx);
+  await Promise.all(pending);
+  return response;
+}
+
+function waPayload(from, text, id = `wamid.${Math.random().toString(36).slice(2)}`) {
+  return {
+    object: 'whatsapp_business_account',
+    entry: [{
+      id: 'WABA',
+      changes: [{
+        field: 'messages',
+        value: {
+          messaging_product: 'whatsapp',
+          metadata: { display_phone_number: '15550001111', phone_number_id: '1234567890' },
+          messages: [{ from, id, timestamp: '1765000000', type: 'text', text: { body: text } }],
+        },
+      }],
+    }],
+  };
+}
+
+async function deliverWhatsApp(env, body, { sign = true } = {}) {
+  const raw = JSON.stringify(body);
+  const headers = { 'content-type': 'application/json' };
+  if (sign) {
+    const mac = crypto.createHmac('sha256', env.WHATSAPP_APP_SECRET).update(raw).digest('hex');
+    headers['x-hub-signature-256'] = `sha256=${mac}`;
+  } else {
+    headers['x-hub-signature-256'] = 'sha256=deadbeef';
+  }
+  const pending = [];
+  const ctx = { waitUntil: (p) => pending.push(p), passThroughOnException() {} };
+  const response = await worker.fetch(
+    new Request('https://mimir.test/whatsapp', { method: 'POST', headers, body: raw }),
+    env,
+    ctx,
+  );
   await Promise.all(pending);
   return response;
 }
@@ -258,7 +304,7 @@ test('a second chat cannot take over the bot', async () => {
   const telegram = await startTelegram();
   const env = makeEnv(telegram, makeAI([]), { OWNER_CHAT_ID: '42' });
   await deliver(env, { message: { chat: { id: 999 }, from: { id: 999 }, text: 'hi' } });
-  assert.match(telegram.sent()[0], /belongs to one person/);
+  assert.equal(telegram.sent().length, 0, 'a stranger gets nothing at all');
   await telegram.close();
 });
 
@@ -423,6 +469,104 @@ test('/status reports usage without calling the model', async () => {
   await deliver(env, text('/status'));
   assert.match(telegram.sent()[0], /Model: @cf\/test\/model/);
   assert.equal(ai.calls.length, 0);
+  await telegram.close();
+});
+
+
+test('the WhatsApp verify handshake answers with the challenge', async () => {
+  const env = makeEnv({ port: 1 }, makeAI([]));
+  const ok = await worker.fetch(
+    new Request('https://mimir.test/whatsapp?hub.mode=subscribe&hub.verify_token=verify-me&hub.challenge=4242'),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(await ok.text(), '4242');
+  const bad = await worker.fetch(
+    new Request('https://mimir.test/whatsapp?hub.mode=subscribe&hub.verify_token=nope&hub.challenge=4242'),
+    env,
+    { waitUntil() {} },
+  );
+  assert.equal(bad.status, 403);
+});
+
+test('an unsigned WhatsApp webhook is refused', async () => {
+  const telegram = await startTelegram();
+  const env = makeEnv(telegram, makeAI([]));
+  const response = await deliverWhatsApp(env, waPayload('919344673908', 'hi'), { sign: false });
+  assert.equal(response.status, 403);
+  assert.equal(telegram.waSent().length, 0);
+  await telegram.close();
+});
+
+test('a WhatsApp message gets a reply and is stored under its own key', async () => {
+  const telegram = await startTelegram();
+  fakeUpstream();
+  const ai = makeAI([{ response: 'Here, in WhatsApp.' }]);
+  const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
+  await deliverWhatsApp(env, waPayload('919344673908', 'hey'));
+  assert.deepEqual(telegram.waSent(), ['Here, in WhatsApp.']);
+  assert.equal(telegram.calls.find((c) => c.method === 'whatsappSend').path, '/v21.0/1234567890/messages');
+  const stored = await env.DB.prepare('SELECT chat_id, role FROM messages ORDER BY id').all();
+  assert.equal(stored.results[0].chat_id, 'whatsapp:919344673908');
+  await telegram.close();
+});
+
+test('a number that is not the owner is ignored on WhatsApp', async () => {
+  const telegram = await startTelegram();
+  fakeUpstream();
+  const ai = makeAI([]);
+  const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
+  await deliverWhatsApp(env, waPayload('919000000000', 'let me in'));
+  assert.equal(telegram.waSent().length, 0);
+  assert.equal(ai.calls.length, 0);
+  await telegram.close();
+});
+
+test('the same WhatsApp message delivered twice is only answered once', async () => {
+  const telegram = await startTelegram();
+  fakeUpstream();
+  const ai = makeAI([{ response: 'Once.' }]);
+  const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
+  const body = waPayload('919344673908', 'hello', 'wamid.FIXED1');
+  await deliverWhatsApp(env, body);
+  await deliverWhatsApp(env, body);
+  assert.equal(telegram.waSent().length, 1);
+  await telegram.close();
+});
+
+test('on WhatsApp an approval is answered in words', async () => {
+  const telegram = await startTelegram();
+  const upstream = fakeUpstream();
+  const ai = makeAI([
+    { response: '', tool_calls: [{ name: 'post_json', arguments: { url: 'https://example.test/hook', body: '{"ping":1}' } }] },
+    { response: 'Done, sent it.' },
+  ]);
+  const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
+  await deliverWhatsApp(env, waPayload('919344673908', 'post the ping'));
+  const card = telegram.waSent().find((t) => /Reply YES/.test(t));
+  assert.ok(card, 'asked for confirmation in words');
+  assert.equal(upstream.hooks(), 0);
+
+  await deliverWhatsApp(env, waPayload('919344673908', 'yes'));
+  assert.equal(upstream.hooks(), 1);
+  const row = await env.DB.prepare('SELECT status FROM pending_actions').first();
+  assert.equal(row.status, 'approved');
+  await telegram.close();
+});
+
+test('on WhatsApp a no leaves the action unrun', async () => {
+  const telegram = await startTelegram();
+  const upstream = fakeUpstream();
+  const ai = makeAI([
+    { response: '', tool_calls: [{ name: 'post_json', arguments: { url: 'https://example.test/hook', body: '{}' } }] },
+  ]);
+  const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
+  await deliverWhatsApp(env, waPayload('919344673908', 'post the ping'));
+  await deliverWhatsApp(env, waPayload('919344673908', 'no'));
+  assert.equal(upstream.hooks(), 0);
+  const row = await env.DB.prepare('SELECT status FROM pending_actions').first();
+  assert.equal(row.status, 'denied');
   await telegram.close();
 });
 
