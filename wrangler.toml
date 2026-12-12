@@ -1,0 +1,30 @@
+name = "mimir"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[ai]
+binding = "AI"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mimir"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Every 5 minutes: fires due reminders and, once a day, the morning digest.
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+TIMEZONE = "Asia/Kolkata"
+MODEL = "@cf/openai/gpt-oss-120b"
+DIGEST_ENABLED = "true"
+DIGEST_TIME = "07:30"
+DIGEST_CITY = "Bengaluru"
+MAX_HISTORY = "14"
+APPROVAL_TTL_MINUTES = "30"
+TELEGRAM_API_BASE = "https://api.telegram.org"
+
+# Secrets (set with `wrangler secret put NAME`):
+#   TELEGRAM_BOT_TOKEN       from @BotFather
+#   TELEGRAM_WEBHOOK_SECRET  any random string, checked on every webhook call
+#   OWNER_CHAT_ID            your numeric Telegram id (optional: first chat claims the bot)

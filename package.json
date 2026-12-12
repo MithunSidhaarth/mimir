@@ -1,0 +1,23 @@
+{
+  "name": "mimir",
+  "version": "1.0.0",
+  "description": "A small personal AI assistant that lives in Telegram, built on Cloudflare Workers, D1 and Workers AI. Free tier, no server, no API key.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:init": "wrangler d1 execute mimir --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute mimir --local --file=./schema.sql",
+    "tail": "wrangler tail",
+    "test": "node --no-warnings test/run.js"
+  },
+  "license": "MIT",
+  "private": false,
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
