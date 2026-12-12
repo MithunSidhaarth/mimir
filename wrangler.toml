@@ -8,7 +8,7 @@ binding = "AI"
 [[d1_databases]]
 binding = "DB"
 database_name = "mimir"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "c11532da-f194-4134-ad9f-3df439a8c9da"
 
 # Every 5 minutes: fires due reminders and, once a day, the morning digest.
 [triggers]
