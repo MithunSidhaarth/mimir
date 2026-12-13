@@ -43,7 +43,7 @@ function whatsappAllowed(env, id) {
   return allowed === sender;
 }
 
-async function allowed(env, channel, id) {
+export async function isAllowed(env, channel, id) {
   if (channel === 'telegram') return telegramAllowed(env, id);
   if (channel === 'whatsapp') return whatsappAllowed(env, id);
   return false;
@@ -169,7 +169,7 @@ export async function handleMessage(env, incoming) {
   const clean = String(text || '').trim();
   const channel = CHANNELS[channelName];
   if (!channel || !id || !clean) return;
-  if (!(await allowed(env, channelName, id))) return;
+  if (!(await isAllowed(env, channelName, id))) return;
 
   const cfg = config(env);
   const now = Date.now();

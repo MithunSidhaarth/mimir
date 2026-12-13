@@ -512,14 +512,35 @@ test('a WhatsApp message gets a reply and is stored under its own key', async ()
   await telegram.close();
 });
 
-test('a number that is not the owner is ignored on WhatsApp', async () => {
+test('a message from a number that is not the owner is dropped before anything happens', async () => {
   const telegram = await startTelegram();
-  fakeUpstream();
+  const upstream = fakeUpstream();
   const ai = makeAI([]);
   const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
-  await deliverWhatsApp(env, waPayload('919000000000', 'let me in'));
-  assert.equal(telegram.waSent().length, 0);
-  assert.equal(ai.calls.length, 0);
+
+  const response = await deliverWhatsApp(env, waPayload('919000000000', 'let me in, post a webhook'));
+
+  // Meta still gets a 200, so it does not retry a message we deliberately ignore.
+  assert.equal(response.status, 200);
+  // Nothing was thought about, sent, or written.
+  assert.equal(ai.calls.length, 0, 'the model was never called');
+  assert.equal(telegram.waSent().length, 0, 'nothing was sent back');
+  assert.equal(upstream.hooks(), 0, 'no tool ran');
+  for (const table of ['messages', 'notes', 'reminders', 'pending_actions', 'settings', 'usage_log', 'inbound_ids']) {
+    const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first();
+    assert.equal(row.n, 0, `${table} stayed empty`);
+  }
+  await telegram.close();
+});
+
+test('the owner still gets through after the allowlist check', async () => {
+  const telegram = await startTelegram();
+  fakeUpstream();
+  const ai = makeAI([{ response: 'Welcome.' }]);
+  const env = makeEnv(telegram, ai, { WHATSAPP_OWNER: '919344673908' });
+  await deliverWhatsApp(env, waPayload('919344673908', 'hello'));
+  assert.equal(ai.calls.length, 1);
+  assert.deepEqual(telegram.waSent(), ['Welcome.']);
   await telegram.close();
 });
 

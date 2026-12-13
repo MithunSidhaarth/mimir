@@ -6,7 +6,7 @@
 //   GET  /health     <- liveness
 //   scheduled()      <- cron: reminders + morning digest
 
-import { handleUpdate, handleMessage } from './agent.js';
+import { handleUpdate, handleMessage, isAllowed } from './agent.js';
 import { runDueReminders, maybeDigest, pruneInbound } from './scheduler.js';
 import { modelName } from './model.js';
 import { verifyTokenMatches, signatureIsValid, parseIncoming } from './channels/whatsapp.js';
@@ -26,6 +26,9 @@ function page(env, startedAt) {
 async function handleWhatsApp(env, body) {
   const messages = parseIncoming(body);
   for (const message of messages) {
+    // The signature proves the request came from Meta, not who sent the message.
+    // Drop anyone who is not the owner before a single row is written.
+    if (!(await isAllowed(env, 'whatsapp', message.id))) continue;
     if (message.messageId) {
       try {
         await env.DB.prepare('INSERT INTO inbound_ids (id, created_at) VALUES (?, ?)')
