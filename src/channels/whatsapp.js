@@ -9,8 +9,8 @@ export function graphBase(env) {
 }
 
 export function verifyTokenMatches(env, token) {
-  const expected = env.WHATSAPP_VERIFY_TOKEN || '';
-  return Boolean(expected) && token === expected;
+  const expected = String(env.WHATSAPP_VERIFY_TOKEN || '').trim();
+  return Boolean(expected) && String(token || '').trim() === expected;
 }
 
 function toHex(buffer) {
